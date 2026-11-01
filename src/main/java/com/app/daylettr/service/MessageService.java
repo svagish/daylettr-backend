@@ -202,9 +202,13 @@ public class MessageService {
         Long sum = dailyVisitorStatRepository.sumMessagesPostedByVisitorId(visitorId);
         long totalMessagesPosted = sum == null ? 0 : sum;
 
-        // The current streak is only "live" once the visitor has posted today.
-        // Otherwise the stored value would leak a stale/broken streak to the client.
-        int effectiveCurrentStreak = postedToday ? vis.getCurrentStreak() : 0;
+        // The streak stays "live" until a full day is missed: if the last counted
+        // day is today or yesterday it can still be continued (recordDay would
+        // increment it). It is only broken once a day has elapsed without a post.
+        LocalDate lastStreakDate = vis.getLastStreakDate();
+        boolean streakAlive = lastStreakDate != null &&
+                (lastStreakDate.equals(today) || lastStreakDate.equals(today.minusDays(1)));
+        int effectiveCurrentStreak = streakAlive ? vis.getCurrentStreak() : 0;
 
         return new VisitorStreakResponse(
                 effectiveCurrentStreak,
