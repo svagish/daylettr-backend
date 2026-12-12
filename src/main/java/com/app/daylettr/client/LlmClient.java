@@ -5,10 +5,13 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
+import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
+import org.springframework.web.client.RestClientResponseException;
 
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -31,6 +34,7 @@ public class LlmClient {
      * Single-turn chat.
      *
      * @return the assistant content from choices[0].message.content
+     * @throws LlmRateLimitException on HTTP 429 / quota-exceeded responses
      * @throws LlmException on transport errors, unexpected payloads or blank content
      */
     public String chat(String systemPrompt, String userPrompt) {
@@ -50,6 +54,17 @@ public class LlmClient {
                     .body(body)
                     .retrieve()
                     .body(String.class);
+        } catch (RestClientResponseException e) {
+            int status = e.getStatusCode().value();
+            String responseBody = e.getResponseBodyAsString();
+            if (status == 429 || isQuotaMessage(responseBody)) {
+                throw new LlmRateLimitException(
+                        "LLM rate limit exceeded (HTTP " + status + "): " + snippet(responseBody), e);
+            }
+            throw new LlmException(
+                    "LLM API error HTTP " + status + ": " + snippet(responseBody), e);
+        } catch (ResourceAccessException e) {
+            throw new LlmException("LLM request timed out or connection failed", e);
         } catch (RuntimeException e) {
             throw new LlmException("LLM request failed", e);
         }
@@ -70,5 +85,25 @@ public class LlmClient {
         } catch (Exception e) {
             throw new LlmException("Failed to parse LLM response", e);
         }
+    }
+
+    /** Quota/rate-limit error bodies that arrive without a 429 status. */
+    private static boolean isQuotaMessage(String body) {
+        if (body == null) {
+            return false;
+        }
+        String b = body.toLowerCase(Locale.ROOT);
+        return b.contains("resource_exhausted")
+                || b.contains("quota")
+                || b.contains("rate limit")
+                || b.contains("rate_limit");
+    }
+
+    private static String snippet(String s) {
+        if (s == null || s.isBlank()) {
+            return "(no body)";
+        }
+        String t = s.trim();
+        return t.length() <= 300 ? t : t.substring(0, 300);
     }
 }

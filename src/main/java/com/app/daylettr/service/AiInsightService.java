@@ -7,13 +7,12 @@ import com.app.daylettr.DTO.PositiveVibesResponse;
 import com.app.daylettr.DTO.ReframeResponse;
 import com.app.daylettr.client.LlmClient;
 import com.app.daylettr.client.LlmException;
+import com.app.daylettr.client.LlmRateLimitException;
 import com.app.daylettr.config.AiProperties;
-import com.app.daylettr.entity.AiDailyInsight;
 import com.app.daylettr.entity.Message;
 import com.app.daylettr.exception.AiNotAvailableException;
 import com.app.daylettr.exception.BadRequestException;
 import com.app.daylettr.exception.ResourceNotFoundException;
-import com.app.daylettr.repository.AiDailyInsightRepository;
 import com.app.daylettr.repository.MessageRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -31,8 +30,11 @@ import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Supplier;
 
 /**
  * Community-wide AI features, all backed by one {@link LlmClient} (Gemini
@@ -42,8 +44,10 @@ import java.util.UUID;
  * <ul>
  *   <li>LLM answers that reference notes must be an <b>index</b> (1..N), never
  *       free text, so the model cannot fabricate note content.</li>
- *   <li>Daily insights are cached in {@link AiDailyInsight} — at most one LLM
- *       call per feature per day, which keeps well inside free-tier limits.</li>
+ *   <li>Community stats are frozen per calendar day: the first computation
+ *       of the day (LLM or its fallback) is what everyone gets for the rest
+ *       of that day — one value and one LLM call per feature per day,
+ *       identical for every user and every reload.</li>
  *   <li>Every cached feature has a deterministic fallback so the endpoint keeps
  *       working when AI is disabled or the call fails; the reframe endpoint
  *       has no fallback and returns 503 instead.</li>
@@ -53,11 +57,6 @@ import java.util.UUID;
 public class AiInsightService {
 
     private static final Logger log = LoggerFactory.getLogger(AiInsightService.class);
-
-    private static final String TYPE_INSPIRING = "YESTERDAY_INSPIRING";
-    private static final String TYPE_VIBES = "POSITIVE_VIBES";
-    private static final String TYPE_MOOD = "MOOD";
-    private static final String TYPE_FEELINGS = "FEELINGS_TODAY";
 
     private static final int SAMPLE_SIZE = 50;
     private static final int CONTENT_SNIPPET_CHARS = 500;
@@ -81,19 +80,41 @@ public class AiInsightService {
             "unhappy", "upset");
 
     private final MessageRepository messageRepository;
-    private final AiDailyInsightRepository aiDailyInsightRepository;
     private final LlmClient llmClient;
     private final AiProperties aiProperties;
     private final ObjectMapper objectMapper = new ObjectMapper();
 
+    /** Per-feature frozen value for the current calendar day. */
+    private final Map<String, CachedValue> dailyCache = new ConcurrentHashMap<>();
+    /** Per-feature single-flight lock: concurrent first-of-day requests share one computation. */
+    private final Map<String, Object> cacheLocks = new ConcurrentHashMap<>();
+
     public AiInsightService(MessageRepository messageRepository,
-                            AiDailyInsightRepository aiDailyInsightRepository,
                             LlmClient llmClient,
                             AiProperties aiProperties) {
         this.messageRepository = messageRepository;
-        this.aiDailyInsightRepository = aiDailyInsightRepository;
         this.llmClient = llmClient;
         this.aiProperties = aiProperties;
+    }
+
+    /**
+     * Runs the live LLM call; on failure (rate limit, timeout, bad payload)
+     * logs the reason and returns null so the caller serves its deterministic
+     * fallback. Rate limits get a distinct log line for observability.
+     */
+    private <T> T aiLlm(String feature, java.util.function.Supplier<T> call) {
+        if (!aiProperties.isEnabled()) {
+            return null;
+        }
+        try {
+            return call.get();
+        } catch (LlmRateLimitException e) {
+            log.warn("Gemini rate limit hit on '{}', serving fallback: {}", feature, e.getMessage());
+            return null;
+        } catch (Exception e) {
+            log.warn("LLM call failed on '{}', serving fallback: {}", feature, e.getMessage());
+            return null;
+        }
     }
 
     // ------------------------------------------------------------ feature 1
@@ -101,30 +122,19 @@ public class AiInsightService {
     /** Yesterday's most inspiring note; falls back to the highest-rated note. */
     @Transactional(readOnly = true)
     public MostInspiringNoteResponse getMostInspiringNote() {
-        LocalDate yesterday = LocalDate.now().minusDays(1);
+        return daily("most-inspiring", this::computeMostInspiringNote);
+    }
 
-        MostInspiringNoteResponse cached = cacheGet(TYPE_INSPIRING, yesterday, MostInspiringNoteResponse.class);
-        if (cached != null) {
-            return cached;
-        }
-
+    /** Computation for "most-inspiring": throws 404 when yesterday had no notes. */
+    private MostInspiringNoteResponse computeMostInspiringNote() {
         List<Message> notes = fetchYesterdayNotes();
         if (notes.isEmpty()) {
             throw new ResourceNotFoundException("No notes were shared yesterday.");
         }
 
-        if (aiProperties.isEnabled()) {
-            try {
-                MostInspiringNoteResponse result = llmPickMostInspiring(notes);
-                cachePut(TYPE_INSPIRING, yesterday, result);
-                return result;
-            } catch (Exception e) {
-                log.warn("LLM pick failed, using rating fallback: {}", e.getMessage());
-            }
-        }
-        // Fallback is never cached: when the LLM is enabled a later request
-        // should retry it; when disabled the computation is cheap anyway.
-        return fallbackMostInspiring(notes);
+        MostInspiringNoteResponse result = aiLlm("most-inspiring",
+                () -> llmPickMostInspiring(notes));
+        return result != null ? result : fallbackMostInspiring(notes);
     }
 
     // ------------------------------------------------------------ feature 2
@@ -132,24 +142,15 @@ public class AiInsightService {
     /** A short warm "vibe check" of the community from today's notes. */
     @Transactional(readOnly = true)
     public PositiveVibesResponse getPositiveVibes() {
-        LocalDate today = LocalDate.now();
+        return daily("positive-vibes", this::computePositiveVibes);
+    }
 
-        PositiveVibesResponse cached = cacheGet(TYPE_VIBES, today, PositiveVibesResponse.class);
-        if (cached != null) {
-            return cached;
-        }
-
+    private PositiveVibesResponse computePositiveVibes() {
         List<String> contents = sampleTodayContents();
-        if (aiProperties.isEnabled() && !contents.isEmpty()) {
-            try {
-                PositiveVibesResponse result = llmPositiveVibes(contents);
-                cachePut(TYPE_VIBES, today, result);
-                return result;
-            } catch (Exception e) {
-                log.warn("LLM vibes failed, using fallback: {}", e.getMessage());
-            }
-        }
-        return fallbackVibes(contents);
+        PositiveVibesResponse result = !contents.isEmpty()
+                ? aiLlm("positive-vibes", () -> llmPositiveVibes(contents))
+                : null;
+        return result != null ? result : fallbackVibes(contents);
     }
 
     // ------------------------------------------------------------ feature 3
@@ -203,24 +204,15 @@ public class AiInsightService {
     /** The internet's mood today; falls back to a sentiment-lexicon ratio. */
     @Transactional(readOnly = true)
     public MoodResponse getMood() {
-        LocalDate today = LocalDate.now();
+        return daily("mood", this::computeMood);
+    }
 
-        MoodResponse cached = cacheGet(TYPE_MOOD, today, MoodResponse.class);
-        if (cached != null) {
-            return cached;
-        }
-
+    private MoodResponse computeMood() {
         List<String> contents = sampleTodayContents();
-        if (aiProperties.isEnabled() && !contents.isEmpty()) {
-            try {
-                MoodResponse result = llmMood(contents);
-                cachePut(TYPE_MOOD, today, result);
-                return result;
-            } catch (Exception e) {
-                log.warn("LLM mood failed, using lexicon fallback: {}", e.getMessage());
-            }
-        }
-        return fallbackMood(contents);
+        MoodResponse result = !contents.isEmpty()
+                ? aiLlm("mood", () -> llmMood(contents))
+                : null;
+        return result != null ? result : fallbackMood(contents);
     }
 
     // ------------------------------------------------------------ feature 5
@@ -228,24 +220,15 @@ public class AiInsightService {
     /** Distinct feelings shared today; falls back to a lexicon-based scan. */
     @Transactional(readOnly = true)
     public FeelingsTodayResponse getFeelingsToday() {
-        LocalDate today = LocalDate.now();
+        return daily("feelings-today", this::computeFeelingsToday);
+    }
 
-        FeelingsTodayResponse cached = cacheGet(TYPE_FEELINGS, today, FeelingsTodayResponse.class);
-        if (cached != null) {
-            return cached;
-        }
-
+    private FeelingsTodayResponse computeFeelingsToday() {
         List<String> contents = sampleTodayContents();
-        if (aiProperties.isEnabled() && !contents.isEmpty()) {
-            try {
-                FeelingsTodayResponse result = llmFeelingsToday(contents);
-                cachePut(TYPE_FEELINGS, today, result);
-                return result;
-            } catch (Exception e) {
-                log.warn("LLM feelings failed, using lexicon fallback: {}", e.getMessage());
-            }
-        }
-        return fallbackFeelingsToday(contents);
+        FeelingsTodayResponse result = !contents.isEmpty()
+                ? aiLlm("feelings-today", () -> llmFeelingsToday(contents))
+                : null;
+        return result != null ? result : fallbackFeelingsToday(contents);
     }
 
     // ------------------------------------------------------------ LLM paths
@@ -468,36 +451,6 @@ public class AiInsightService {
                 .toList();
     }
 
-    // ------------------------------------------------------------ caching
-
-    private <T> T cacheGet(String type, LocalDate date, Class<T> clazz) {
-        try {
-            return aiDailyInsightRepository.findByTypeAndInsightDate(type, date)
-                    .map(AiDailyInsight::getContent)
-                    .map(json -> objectMapper.readValue(json, clazz))
-                    .orElse(null);
-        } catch (Exception e) {
-            log.warn("Failed to read cached insight {}: {}", type, e.getMessage());
-            return null;
-        }
-    }
-
-    private void cachePut(String type, LocalDate date, Object dto) {
-        try {
-            if (aiDailyInsightRepository.findByTypeAndInsightDate(type, date).isPresent()) {
-                return; // already generated today (concurrent request)
-            }
-            AiDailyInsight row = new AiDailyInsight();
-            row.setType(type);
-            row.setInsightDate(date);
-            row.setContent(objectMapper.writeValueAsString(dto));
-            aiDailyInsightRepository.save(row);
-        } catch (Exception e) {
-            // Unique(type,date) violation on a race is fine — a row exists.
-            log.warn("Failed to cache insight {}: {}", type, e.getMessage());
-        }
-    }
-
     // ------------------------------------------------------------ parsing utils
 
     private JsonNode parseJson(String raw) {
@@ -532,5 +485,43 @@ public class AiInsightService {
 
     private static int clamp(int v, int min, int max) {
         return Math.max(min, Math.min(max, v));
+    }
+
+    // ------------------------------------------------------------ daily cache
+
+    /**
+     * Serves a community-wide value frozen per calendar day.
+     *
+     * <p>First computation of the day (LLM or its fallback) is stored under the
+     * current {@code LocalDate} and reused until midnight, so every user and
+     * every reload gets the identical value — and exactly one LLM call per
+     * feature per day. Concurrent first-of-day requests share one computation
+     * via a per-feature lock. Errors are never cached: a failing day
+     * re-tries on the next request, and a 404 (no notes) re-checks on every
+     * request until notes exist.
+     */
+    @SuppressWarnings("unchecked")
+    private <T> T daily(String feature, Supplier<T> computer) {
+        LocalDate today = LocalDate.now();
+
+        CachedValue hit = dailyCache.get(feature);
+        if (hit != null && hit.date().equals(today)) {
+            return (T) hit.value();
+        }
+
+        Object lock = cacheLocks.computeIfAbsent(feature, k -> new Object());
+        synchronized (lock) {
+            hit = dailyCache.get(feature);
+            if (hit != null && hit.date().equals(today)) {
+                return (T) hit.value();
+            }
+            T computed = computer.get();
+            dailyCache.put(feature, new CachedValue(today, computed));
+            return computed;
+        }
+    }
+
+    /** One frozen value for the calendar day it was computed on. */
+    private record CachedValue(LocalDate date, Object value) {
     }
 }
