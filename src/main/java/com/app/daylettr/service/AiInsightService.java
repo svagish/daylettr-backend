@@ -24,12 +24,10 @@ import tools.jackson.databind.ObjectMapper;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -47,7 +45,9 @@ import java.util.function.Supplier;
  *   <li>Community stats are frozen per calendar day: the first computation
  *       of the day (LLM or its fallback) is what everyone gets for the rest
  *       of that day — one value and one LLM call per feature per day,
- *       identical for every user and every reload.</li>
+ *       identical for every user and every reload. Exception: feelings-today
+ *       is a live count, recomputed on every request (deterministic lexicon
+ *       scan, no LLM call).</li>
  *   <li>Every cached feature has a deterministic fallback so the endpoint keeps
  *       working when AI is disabled or the call fails; the reframe endpoint
  *       has no fallback and returns 503 instead.</li>
@@ -217,18 +217,14 @@ public class AiInsightService {
 
     // ------------------------------------------------------------ feature 5
 
-    /** Distinct feelings shared today; falls back to a lexicon-based scan. */
+    /**
+     * Distinct feelings shared today. Live on every request — it is a count
+     * and must reflect notes posted today by anyone, so it skips the daily
+     * cache entirely. Deterministic lexicon scan: no LLM call involved.
+     */
     @Transactional(readOnly = true)
     public FeelingsTodayResponse getFeelingsToday() {
-        return daily("feelings-today", this::computeFeelingsToday);
-    }
-
-    private FeelingsTodayResponse computeFeelingsToday() {
-        List<String> contents = sampleTodayContents();
-        FeelingsTodayResponse result = !contents.isEmpty()
-                ? aiLlm("feelings-today", () -> llmFeelingsToday(contents))
-                : null;
-        return result != null ? result : fallbackFeelingsToday(contents);
+        return lexiconFeelingsToday(sampleTodayContents());
     }
 
     // ------------------------------------------------------------ LLM paths
@@ -303,40 +299,6 @@ public class AiInsightService {
         return new MoodResponse(label, summary, score, contents.size());
     }
 
-    private FeelingsTodayResponse llmFeelingsToday(List<String> contents) {
-        StringBuilder sb = new StringBuilder();
-        for (String c : contents) {
-            sb.append("- ").append(snippet(c)).append('\n');
-        }
-        String raw = llmClient.chat(
-                "You are an analyst of online community sentiment. Reply with strict JSON only, no other text.",
-                "Below are notes shared today by a community of strangers:\n" + sb
-                        + "\nList the distinct feelings or emotions expressed in these notes. "
-                        + "Use lowercase words or short phrases, no duplicates. Reply with ONLY a JSON object: "
-                        + "{\"feelings\": [\"grateful\", \"anxious\", ...]}");
-
-        JsonNode arr = parseJson(raw).path("feelings");
-        if (!arr.isArray()) {
-            throw new LlmException("LLM feelings was not an array");
-        }
-        List<String> feelings = new ArrayList<>();
-        Set<String> seen = new LinkedHashSet<>();
-        for (JsonNode n : arr) {
-            String f = n.stringValue();
-            if (f == null || f.isBlank()) {
-                continue;
-            }
-            String norm = f.trim().toLowerCase(Locale.ROOT);
-            if (seen.add(norm)) {
-                feelings.add(norm);
-            }
-        }
-        if (feelings.isEmpty()) {
-            throw new LlmException("LLM returned no feelings");
-        }
-        return new FeelingsTodayResponse(feelings.size(), feelings, contents.size());
-    }
-
     // ------------------------------------------------------------ fallbacks
 
     private MostInspiringNoteResponse fallbackMostInspiring(List<Message> notes) {
@@ -390,7 +352,7 @@ public class AiInsightService {
                 score, analyzed);
     }
 
-    private FeelingsTodayResponse fallbackFeelingsToday(List<String> contents) {
+    private FeelingsTodayResponse lexiconFeelingsToday(List<String> contents) {
         Set<String> found = new LinkedHashSet<>();
         for (String c : contents) {
             for (String token : c.toLowerCase().split("[^a-z']+")) {
