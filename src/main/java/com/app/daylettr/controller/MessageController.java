@@ -15,6 +15,8 @@ import org.springframework.validation.annotation.Validated;
 import org.springframework.web.bind.annotation.*;
 
 import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
 @Validated
@@ -66,10 +68,16 @@ public class MessageController {
     public ResponseEntity<Map<String, Object>> checkStatus(@RequestHeader("X-Visitor-Id") UUID visitorId) {
         boolean onCooldown = messageService.isUserOnCooldown(visitorId);
         LocalDateTime lastPostedAt = messageService.getLastPostedAt(visitorId);
-        return ResponseEntity.ok(Map.of(
-                "onCooldown", onCooldown,
-                "lastPostedAt", lastPostedAt
-        ));
+        // lastPostedAt is stored as a UTC wall-clock (VM TZ is UTC); serialize
+        // it as epoch millis so the browser parses an absolute instant instead
+        // of a naive string (which JS would misread as local time, shifting the
+        // displayed cooldown by the UTC/local offset).
+        Map<String, Object> body = new HashMap<>();
+        body.put("onCooldown", onCooldown);
+        body.put("lastPostedAt", lastPostedAt == null
+                ? null
+                : lastPostedAt.atZone(ZoneOffset.UTC).toInstant().toEpochMilli());
+        return ResponseEntity.ok(body);
     }
 
 }
