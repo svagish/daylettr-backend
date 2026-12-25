@@ -3,6 +3,8 @@ name: Deploy Daylettr Backend
 on:
   push:
     branches: ["master"]
+  pull_request:
+    branches: ["master"]
   workflow_dispatch:
 
 permissions:
@@ -35,20 +37,24 @@ jobs:
           fi
 
       - name: Stage executable JAR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
         run: |
           JAR_FILE=$(ls target/*.jar | grep -v 'original' | head -n 1)
           cp "$JAR_FILE" daylettr-backend.jar
 
       - name: Authenticate to Google Cloud (OIDC)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
         uses: google-github-actions/auth@v2
         with:
           workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
 
       - name: Set up gcloud CLI
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
         uses: google-github-actions/setup-gcloud@v2
 
       - name: Upload JAR via IAP
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
         run: |
           gcloud compute scp daylettr-backend.jar "${{ secrets.GCP_VM_NAME }}:~/daylettr-backend.jar" \
             --zone="${{ secrets.GCP_ZONE }}" \
@@ -56,6 +62,7 @@ jobs:
             --tunnel-through-iap
 
       - name: Swap JAR & restart service
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
         run: |
           gcloud compute ssh "${{ secrets.GCP_VM_NAME }}" \
             --zone="${{ secrets.GCP_ZONE }}" \
