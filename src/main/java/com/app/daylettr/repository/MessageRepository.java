@@ -21,4 +21,7 @@ public interface MessageRepository extends JpaRepository<Message, UUID> {
     // Projection: only today's contents, used server-side to count community words
     @Query("select m.content from Message m where m.createdAt >= :start")
     List<String> findTodayContents(@Param("start") LocalDateTime start);
+
+    // Notes not yet analyzed by the feelings job; oldest first, capped via the Pageable
+    List<Message> findByFeelingsAnalyzedAtIsNullAndCreatedAtGreaterThanEqual(LocalDateTime since, org.springframework.data.domain.Pageable pageable);
 }

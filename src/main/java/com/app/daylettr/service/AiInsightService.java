@@ -13,6 +13,7 @@ import com.app.daylettr.entity.Message;
 import com.app.daylettr.exception.AiNotAvailableException;
 import com.app.daylettr.exception.BadRequestException;
 import com.app.daylettr.exception.ResourceNotFoundException;
+import com.app.daylettr.repository.MessageFeelingRepository;
 import com.app.daylettr.repository.MessageRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -80,6 +81,7 @@ public class AiInsightService {
             "unhappy", "upset");
 
     private final MessageRepository messageRepository;
+    private final MessageFeelingRepository feelingRepository;
     private final LlmClient llmClient;
     private final AiProperties aiProperties;
     private final ObjectMapper objectMapper = new ObjectMapper();
@@ -90,9 +92,11 @@ public class AiInsightService {
     private final Map<String, Object> cacheLocks = new ConcurrentHashMap<>();
 
     public AiInsightService(MessageRepository messageRepository,
+                            MessageFeelingRepository feelingRepository,
                             LlmClient llmClient,
                             AiProperties aiProperties) {
         this.messageRepository = messageRepository;
+        this.feelingRepository = feelingRepository;
         this.llmClient = llmClient;
         this.aiProperties = aiProperties;
     }
@@ -220,11 +224,21 @@ public class AiInsightService {
     /**
      * Distinct feelings shared today. Live on every request — it is a count
      * and must reflect notes posted today by anyone, so it skips the daily
-     * cache entirely. Deterministic lexicon scan: no LLM call involved.
+     * cache entirely. A COUNT(DISTINCT feeling) over the rows the batch job
+     * stored: no LLM call on the request path. Until the first batch of the
+     * day has landed (no stored rows yet), falls back to the deterministic
+     * lexicon scan.
      */
     @Transactional(readOnly = true)
     public FeelingsTodayResponse getFeelingsToday() {
-        return lexiconFeelingsToday(sampleTodayContents());
+        LocalDateTime start = LocalDate.now().atStartOfDay();
+        List<String> stored = feelingRepository.findDistinctFeelingsSince(start);
+        if (stored.isEmpty()) {
+            return lexiconFeelingsToday(sampleTodayContents());
+        }
+        List<String> feelings = stored.stream().sorted().toList();
+        int notesAnalyzed = (int) feelingRepository.countDistinctMessagesWithFeelingsSince(start);
+        return new FeelingsTodayResponse(feelings.size(), feelings, notesAnalyzed);
     }
 
     // ------------------------------------------------------------ LLM paths
