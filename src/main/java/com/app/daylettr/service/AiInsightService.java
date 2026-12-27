@@ -25,9 +25,10 @@ import tools.jackson.databind.ObjectMapper;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.HashSet;
-import java.util.LinkedHashSet;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -224,21 +225,58 @@ public class AiInsightService {
     /**
      * Distinct feelings shared today. Live on every request — it is a count
      * and must reflect notes posted today by anyone, so it skips the daily
-     * cache entirely. A COUNT(DISTINCT feeling) over the rows the batch job
-     * stored: no LLM call on the request path. Until the first batch of the
-     * day has landed (no stored rows yet), falls back to the deterministic
-     * lexicon scan.
+     * cache entirely. Frequency-ordered over the rows the batch job stored,
+     * plus a templated one-line gist: no LLM call on the request path. Until
+     * the first batch of the day has landed (no stored rows yet), falls back
+     * to the deterministic lexicon scan.
      */
     @Transactional(readOnly = true)
     public FeelingsTodayResponse getFeelingsToday() {
         LocalDateTime start = LocalDate.now().atStartOfDay();
-        List<String> stored = feelingRepository.findDistinctFeelingsSince(start);
-        if (stored.isEmpty()) {
+        List<Object[]> counts = new ArrayList<>(feelingRepository.findFeelingCountsSince(start));
+        if (counts.isEmpty()) {
             return lexiconFeelingsToday(sampleTodayContents());
         }
-        List<String> feelings = stored.stream().sorted().toList();
+        // Most-occurring feeling first; alphabetical tie-break keeps it deterministic.
+        counts.sort(Comparator
+                .comparingLong((Object[] r) -> (Long) r[1]).reversed()
+                .thenComparing(r -> (String) r[0]));
+        List<String> feelings = counts.stream().map(r -> (String) r[0]).toList();
         int notesAnalyzed = (int) feelingRepository.countDistinctMessagesWithFeelingsSince(start);
-        return new FeelingsTodayResponse(feelings.size(), feelings, notesAnalyzed);
+        Map<String, Long> sentiment = sentimentMixSince(start);
+        return new FeelingsTodayResponse(
+                feelings.size(), feelings, notesAnalyzed, buildGist(feelings, sentiment));
+    }
+
+    /** Positive/neutral/negative mix of analyzed notes since {@code start}. */
+    private Map<String, Long> sentimentMixSince(LocalDateTime start) {
+        Map<String, Long> mix = new HashMap<>();
+        for (Object[] row : messageRepository.findSentimentCountsSince(start)) {
+            mix.put((String) row[0], (Long) row[1]);
+        }
+        return mix;
+    }
+
+    /**
+     * One short templated sentence over the day's feelings: the top three most
+     * occurring feelings, framed by the day's sentiment mix. Deterministic —
+     * no LLM call on the request path.
+     */
+    private String buildGist(List<String> orderedFeelings, Map<String, Long> sentiment) {
+        String top = andPhrase(orderedFeelings.subList(0, Math.min(3, orderedFeelings.size())));
+        long positive = sentiment.getOrDefault("positive", 0L);
+        long negative = sentiment.getOrDefault("negative", 0L);
+        String lead = negative > positive
+                ? "A heavier day for the community — " + top
+                : "The community is feeling " + top;
+        return lead + " today.";
+    }
+
+    /** ["a","b","c"] -> "a, b and c"; ["a","b"] -> "a and b"; ["a"] -> "a". */
+    private String andPhrase(List<String> words) {
+        if (words.size() == 1) return words.get(0);
+        return String.join(", ", words.subList(0, words.size() - 1))
+                + " and " + words.get(words.size() - 1);
     }
 
     // ------------------------------------------------------------ LLM paths
@@ -367,16 +405,31 @@ public class AiInsightService {
     }
 
     private FeelingsTodayResponse lexiconFeelingsToday(List<String> contents) {
-        Set<String> found = new LinkedHashSet<>();
+        Map<String, Long> counts = new HashMap<>();
         for (String c : contents) {
             for (String token : c.toLowerCase().split("[^a-z']+")) {
                 if (POSITIVE_WORDS.contains(token) || NEGATIVE_WORDS.contains(token)) {
-                    found.add(token);
+                    counts.merge(token, 1L, Long::sum);
                 }
             }
         }
-        List<String> feelings = found.stream().sorted().toList();
-        return new FeelingsTodayResponse(feelings.size(), feelings, contents.size());
+        List<String> feelings = counts.entrySet().stream()
+                .sorted(Map.Entry.<String, Long>comparingByValue().reversed()
+                        .thenComparing(Map.Entry.comparingByKey()))
+                .map(Map.Entry::getKey)
+                .toList();
+        String gist;
+        if (feelings.isEmpty()) {
+            gist = "No feelings captured yet today.";
+        } else {
+            int score = positivityScore(contents);
+            String top = andPhrase(feelings.subList(0, Math.min(3, feelings.size())));
+            String lead = score < 40
+                    ? "A heavier day for the community — " + top
+                    : "The community is feeling " + top;
+            gist = lead + " today.";
+        }
+        return new FeelingsTodayResponse(feelings.size(), feelings, contents.size(), gist);
     }
 
     static int positivityScore(List<String> contents) {

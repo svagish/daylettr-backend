@@ -24,4 +24,11 @@ public interface MessageRepository extends JpaRepository<Message, UUID> {
 
     // Notes not yet analyzed by the feelings job; oldest first, capped via the Pageable
     List<Message> findByFeelingsAnalyzedAtIsNullAndCreatedAtGreaterThanEqual(LocalDateTime since, org.springframework.data.domain.Pageable pageable);
+
+    // Sentiment mix for notes analyzed since {@code start}: one [sentiment, count] row
+    // per value. Feeds the feelings-today gist tone.
+    @Query("select m.sentiment, count(m) from Message m " +
+            "where m.createdAt >= :start and m.sentiment is not null " +
+            "group by m.sentiment")
+    List<Object[]> findSentimentCountsSince(@Param("start") LocalDateTime start);
 }

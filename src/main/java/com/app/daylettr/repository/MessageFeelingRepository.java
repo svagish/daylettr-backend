@@ -28,4 +28,14 @@ public interface MessageFeelingRepository extends JpaRepository<MessageFeeling, 
     @Query("select count(distinct mf.messageId) from MessageFeeling mf " +
             "where mf.messageId in (select m.id from Message m where m.createdAt >= :start)")
     long countDistinctMessagesWithFeelingsSince(@Param("start") LocalDateTime start);
+
+    /**
+     * Per-feeling counts for notes created since {@code start}, one row per
+     * feeling: {@code [feeling, count]}. Drives the endpoint's frequency
+     * ordering (most-occurring first) and its top-3 "gist".
+     */
+    @Query("select mf.feeling, count(mf) from MessageFeeling mf " +
+            "where mf.messageId in (select m.id from Message m where m.createdAt >= :start) " +
+            "group by mf.feeling")
+    List<Object[]> findFeelingCountsSince(@Param("start") LocalDateTime start);
 }
