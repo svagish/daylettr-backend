@@ -36,6 +36,14 @@ public class Message {
     @Column(name = "created_at")
     private LocalDateTime createdAt;
 
+    /** LLM sentiment: positive, neutral or negative; null = not analyzed yet. */
+    @Column(name = "sentiment", length = 16)
+    private String sentiment;
+
+    /** Set when the LLM has analyzed this note; null = pending. */
+    @Column(name = "feelings_analyzed_at")
+    private LocalDateTime feelingsAnalyzedAt;
+
     @PrePersist
     public void onCreate() {
         this.createdAt = LocalDateTime.now();
